@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from threading import Event
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -103,6 +104,47 @@ class TestTerminalSession(TestCase):
         self.assert_terminal(self.client.get("/experiment"))
         self.manager.remove("first")
         self.assertEqual(self.client.get("/experiment").status_code, 412)
+
+    def test_overlapping_posts_apply_only_the_first_submission(self):
+        moving, release = Event(), Event()
+        stale = self.session_client("first")
+        entry = self.manager.get_session("first")
+        lock = entry.lock
+
+        def advance(direction):
+            if moving.is_set():
+                # Expose a duplicate move without making both requests wait.
+                release.set()
+                return
+            moving.set()
+            if not release.wait(5):
+                raise TimeoutError("Second POST did not reach the session")
+            self.exp.current_page.name = "checkpoint"
+
+        @contextmanager
+        def observe_second_post():
+            # Keep the real lock and signal before the second request blocks.
+            release.set()
+            with lock:
+                yield
+
+        movement = self.exp.movement_manager
+        movement.move.side_effect = advance
+        answer = dict(self.form, x="11", y="101")
+        other = dict(self.form, x="22", y="202")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(self.client.post, "/experiment", data=answer)
+            self.assertTrue(moving.wait(3))
+            with patch.object(entry, "lock", observe_second_post()):
+                second = stale.post("/experiment", data=other)
+            self.assertEqual(first.result(timeout=3).status_code, 302)
+
+        self.assertEqual(second.status_code, 302)
+        movement.current_page._set_data.assert_called_once()
+        data = movement.current_page._set_data.call_args.args[0]
+        self.assertEqual((data["x"], data["y"]), ("11", "101"))
+        movement.move.assert_called_once_with(direction="forward")
+        self.exp.abort.assert_not_called()
 
     def test_concurrent_request_waits_only_in_same_session(self):
         entered, release = Event(), Event()
