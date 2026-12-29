@@ -24,6 +24,7 @@ from flask import (
     url_for,
 )
 from flask_login import current_user
+from werkzeug.exceptions import HTTPException
 
 from mortimer.models import WebExperiment
 from mortimer.utils import is_social_media_preview, render_social_media_preview
@@ -91,6 +92,12 @@ def import_script(experiment_id):
     return module
 
 
+class _Session:
+    def __init__(self, experiment):
+        self.experiment = experiment
+        self.lock = Lock()
+
+
 class ExperimentManager:
     def __init__(self, timeout=60 * 60 * 24 * 2):
         self.timeout = timeout
@@ -99,9 +106,8 @@ class ExperimentManager:
 
     def save(self, key, experiment):
         self.remove_outdated()
-        self.lock.acquire()
-        self.experiments[key] = (int(time()), experiment)
-        self.lock.release()
+        with self.lock:
+            self.experiments[key] = (int(time()), _Session(experiment))
 
     def remove(self, key):
         self.remove_outdated()
@@ -112,21 +118,21 @@ class ExperimentManager:
             pass
         self.lock.release()
 
-    def get(self, key):
+    def get_session(self, key):
         self.remove_outdated()
-        self.lock.acquire()
-        rv = self.experiments.get(key, (None, None))[1]
+        with self.lock:
+            if key not in self.experiments:
+                logging.getLogger("mortimer").warning("Unknown experiment session")
+                abort(412)
+            _, entry = self.experiments[key]
+            self.experiments[key] = (int(time()), entry)
+            return entry
 
-        self.lock.release()
-        if rv is None:
-            molog = logging.getLogger("mortimer")
-            molog.warning(
-                f"Tried to access experiment with session id '{key}'. Available Keys:"
-                f" {list(self.experiments.keys())}"
-            )
-            abort(412)
-        self.save(key, rv)
-        return rv
+    def get(self, key):
+        experiment = self.get_session(key).experiment
+        if experiment is None:
+            abort(_terminal_response())
+        return experiment
 
     def remove_outdated(self):
         self.lock.acquire()
@@ -144,6 +150,53 @@ class ExperimentManager:
 
 experiment_manager = ExperimentManager()
 alfredo = Blueprint("alfredo", __name__, template_folder="templates")
+
+
+def _terminal_response():
+    response = make_response("This session has ended due to a technical problem.", 500)
+    response.cache_control.no_store = True
+    return response
+
+
+def _abort_session(experiment, log):
+    try:
+        if not experiment.finished and not experiment.aborted:
+            experiment.abort(reason="error")
+    except Exception:
+        log.exception("Exception while aborting experiment session.")
+
+
+def _run_session(sid, action, *args):
+    entry = experiment_manager.get_session(sid)
+    # Check inside the lock so waiting requests also observe a failed transition.
+    with entry.lock:
+        experiment = entry.experiment
+        if experiment is None:
+            return _terminal_response()
+        try:
+            return action(experiment, *args)
+        except Exception as exc:
+            if isinstance(exc, HTTPException) and exc.code and 400 <= exc.code < 500:
+                raise
+            # Retire the experiment before invoking any user-defined abort hooks.
+            entry.experiment = None
+            log = alfredlog.QueuedLoggingInterface(
+                "alfred3", f"exp.{experiment.exp_id!s}"
+            )
+            log.session_id = sid
+            msg = "Exception during experiment execution."
+            log.exception(msg)
+            _abort_session(experiment, log)
+            if current_user.is_authenticated:
+                flash(f"{msg} For further details, take a look at the log.", "danger")
+                return redirect(
+                    url_for(
+                        "web_experiments.experiment",
+                        username=current_user.username,
+                        exp_title=experiment.title,
+                    )
+                )
+            return _terminal_response()
 
 
 @alfredo.route("/")
@@ -252,10 +305,9 @@ def experiment():
         )
         abort(412)
 
-    experiment = experiment_manager.get(sid)
-    tkey = experiment.current_page.name + sid
+    def render_or_move(experiment):
+        tkey = experiment.current_page.name + sid
 
-    try:
         if request.method == "GET":
             url_pagename = request.args.get(
                 "page", None
@@ -294,22 +346,7 @@ def experiment():
                 abort(400)
             return redirect(url_for("alfredo.experiment"))
 
-    except Exception:
-        log = alfredlog.QueuedLoggingInterface("alfred3", f"exp.{experiment.exp_id!s}")
-        log.session_id = sid
-        msg = "Exception during experiment execution."
-        log.exception(msg)
-        if current_user.is_authenticated:
-            flash(f"{msg} For further details, take a look at the log.", "danger")
-            return redirect(
-                url_for(
-                    "web_experiments.experiment",
-                    username=current_user.username,
-                    exp_title=experiment.title,
-                )
-            )
-        else:
-            abort(500)
+    return _run_session(sid, render_or_move)
 
 
 @alfredo.route("/staticfile/<identifier>")
@@ -350,7 +387,13 @@ def dynamicfile(identifier):
 def callable(identifier):
     try:
         sid = session["sid"]
-        experiment = experiment_manager.get(sid)
+    except KeyError:
+        abort(404)
+    return _run_session(sid, _callable_response, identifier)
+
+
+def _callable_response(experiment, identifier):
+    try:
         f = experiment.user_interface_controller.get_callable(identifier)
     except KeyError:
         abort(404)
